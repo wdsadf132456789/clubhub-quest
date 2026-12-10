@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="{{ROOM_PATH}}/manifest.webmanifest">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ClubHub · Phone VR</title>
+<style>
+  * { box-sizing: border-box }
+  html, body { height: 100%; margin: 0; overflow: hidden }
+  body { min-height: 100dvh }
+  body { background: #090f1a; color: #f5ebdd; font: 16px system-ui, sans-serif }
+  button { background: #69c9af; color: #172941; font: inherit; font-weight: 700;
+    border: 0; border-radius: 12px; padding: 10px 14px; cursor: pointer }
+  .setup { position: absolute; z-index: 2; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: min(94vw, 430px); padding: 20px; border: 1px solid #475b74; border-radius: 16px; background: #172941 }
+  .setup h1 { margin: 0 0 8px; font-size: 24px }
+  .setup p { margin: 0 0 12px; font-size: 14px }
+  .setup label { display: block; margin: 10px 0 14px }
+  [hidden] { display: none !important }
+  #stereo { display: flex; width: 100%; height: 100%; justify-content: center; align-items: center }
+  .eye { width: min(50vw, 100dvh); aspect-ratio: 1; position: relative; overflow: hidden;
+    background-repeat: no-repeat; background-size: 100% 100% }
+  .crosshair { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: 14px; height: 14px; border: 2px solid #fff9ea; border-radius: 50%; box-shadow: 0 0 4px #172941 }
+  #stereo.drawing .crosshair { width: 7px; height: 7px; background: white; border-color: white }
+  .hint { position: absolute; left: 8%; right: 8%; top: 59%; text-align: center;
+    font-size: clamp(9px, 2.45vw, 13px); text-shadow: 0 1px 5px #000; color: #fff9ea }
+  .meter { position: absolute; left: 35%; width: 30%; top: 55%; height: 3px; background: #172941;
+    border-radius: 4px; overflow: hidden }
+  .meter i { display: block; width: 0; height: 100%; background: #69c9af }
+  #tools { position: absolute; z-index: 1; bottom: max(4px, env(safe-area-inset-bottom)); width: 100%;
+    display: flex; justify-content: center; gap: 5px; padding-inline: 5px }
+  #tools button { padding: 6px 9px; font-size: 11px }
+  #portrait { display: none; position: absolute; z-index: 1; top: 6px; width: 100%; text-align: center;
+    font-size: 12px; pointer-events: none }
+  @media (orientation: portrait) { #portrait { display: block } }
+</style>
+</head>
+<body>
+<div id="stereo" aria-label="ClubHub split-screen game view">
+  <div class="eye"><div class="crosshair"></div><div class="meter"><i></i></div><div class="hint"></div></div>
+  <div class="eye"><div class="crosshair"></div><div class="meter"><i></i></div><div class="hint"></div></div>
+</div>
+<p id="portrait">Turn your phone sideways</p>
+<section class="setup" id="setup">
+  <h1>ClubHub Phone VR</h1>
+  <p>Hold your phone sideways, face forward, and allow motion access. Then put it in your VR glasses.</p>
+  <p>Look at the floating Gaze menu and select Teleport. Keep looking at one clear floor spot for three seconds.</p>
+  <button id="start" type="button">Enable motion and start</button>
+  <button id="preview" type="button" hidden>Preview with mouse</button>
+  <p id="fullscreen-help" hidden>For a view without Safari's toolbar, choose Share → Add to Home Screen, leave Open as Web App on, then launch ClubHub from the Home Screen.</p>
+  <p id="status" role="status"></p>
+</section>
+<nav id="tools" aria-label="Phone VR controls" hidden>
+  <button type="button" data-command="recenter">Recenter</button>
+  <button type="button" id="fullscreen">Fullscreen</button>
+</nav>
+<script>
+  'use strict';
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const token = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+  const route = location.pathname;
+  const setup = document.querySelector('#setup');
+  const status = document.querySelector('#status');
+  const tools = document.querySelector('#tools');
+  const start = document.querySelector('#start');
+  const preview = document.querySelector('#preview');
+  const eyes = [...document.querySelectorAll('.eye')];
+  const stereo = document.querySelector('#stereo');
+  const fullscreenHelp = document.querySelector('#fullscreen-help');
+  const fullscreenButton = document.querySelector('#fullscreen');
+  const canFullscreen = !!(document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen);
+  const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches ||
+    matchMedia('(display-mode: fullscreen)').matches;
+  const ios = /iPhone|iPod/i.test(navigator.userAgent);
+  fullscreenHelp.hidden = standalone || (!ios && canFullscreen);
+  fullscreenButton.hidden = standalone || !canFullscreen;
+  const hints = [...document.querySelectorAll('.hint')];
+  const meters = [...document.querySelectorAll('.meter i')];
+  const local = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+  let orientation;
+  let mouseMode = false;
+  let active = false;
+  let waiting = false;
+  let previousUrl;
+  let pairing = false;
+  let command = '';
+  let commandId = 0;
+  let busy = false;
+  let inputTimer;
+  let lastPayload;
+  let lastInputAt = 0;
+
+  if (!/^\/test\/\d{4}$/.test(route)) {
+    status.textContent = 'Open the four-digit link copied from ClubHub.';
+    start.disabled = true;
+  } else if (local) preview.hidden = false;
+
+  const multiply = ([x, y, z, w], [a, b, c, d]) => [
+    w * a + x * d + y * c - z * b,
+    w * b - x * c + y * d + z * a,
+    w * c + x * b - y * a + z * d,
+    w * d - x * a - y * b - z * c
+  ];
+  const axis = (i, angle) => {
+    const q = [0, 0, 0, Math.cos(angle / 2)];
+    q[i] = Math.sin(angle / 2);
+    return q;
+  };
+
+  function updateOrientation(event) {
+    if (![event.alpha, event.beta, event.gamma].every(Number.isFinite)) return;
+    const rad = Math.PI / 180;
+    const screenAngle = screen.orientation?.angle ?? window.orientation ?? 0;
+    let q = multiply(axis(1, event.alpha * rad), axis(0, event.beta * rad));
+    q = multiply(q, axis(2, -event.gamma * rad));
+    q = multiply(q, axis(0, -Math.PI / 2));
+    q = multiply(q, axis(2, -screenAngle * rad));
+    orientation = [-q[0], -q[1], q[2], q[3]];
+    if (waiting) enter();
+  }
+
+  function showHint(text, percent = 0) {
+    stereo.classList.toggle('drawing', text === 'White marker');
+    for (const hint of hints) hint.textContent = text;
+    for (const meter of meters) meter.style.width = Math.max(0, Math.min(100, percent || 0)) + '%';
+  }
+
+  function sendCommand(action) {
+    command = action;
+    // The host deduplicates commands while orientation is sent repeatedly.
+    commandId = Math.max(commandId + 1, Date.now());
+  }
+
+  function requestFullscreen() {
+    if (document.fullscreenElement || document.webkitFullscreenElement) return;
+    const root = document.documentElement;
+    const request = root.requestFullscreen || root.webkitRequestFullscreen;
+    if (!request) return;
+    try { Promise.resolve(request.call(root)).catch(() => {}); } catch {}
+  }
+
+  function disconnected() {
+    if (!active) return;
+    active = false;
+    clearInterval(inputTimer);
+    tools.hidden = true;
+    setup.hidden = false;
+    status.textContent = 'Disconnected from PC. Start again to pair.';
+    showHint('');
+    if (previousUrl) URL.revokeObjectURL(previousUrl);
+    previousUrl = undefined;
+    for (const eye of eyes) eye.style.backgroundImage = 'none';
+  }
+
+  async function sendInput() {
+    if (!active || !orientation || busy) return;
+    const values = orientation.map(value => value.toFixed(4));
+    const payload = [...values, commandId, command, 0].join(',');
+    if (payload === lastPayload && performance.now() - lastInputAt < 250) return;
+    busy = true;
+    try {
+      const response = await fetch(route + '/input', {
+        method: 'POST',
+        signal: AbortSignal.timeout(2500),
+        headers: {
+          Authorization: 'Bearer ' + token,
+          'X-ClubHub-Input': payload
+        }
+      });
+      if (response.status === 404) disconnected();
+      if (response.ok) {
+        lastPayload = payload;
+        lastInputAt = performance.now();
+      }
+    } catch {
+      showHint('Waiting for the desktop host');
+    } finally { busy = false; }
+  }
+
+  async function fetchFrame() {
+    if (!active) return;
+    const started = performance.now();
+    try {
+      const response = await fetch(route + '/frame', {
+        signal: AbortSignal.timeout(2500),
+        headers: { Authorization: 'Bearer ' + token }
+      });
+      if (response.status === 404) disconnected();
+      else if (response.status === 204) showHint('Waiting for the desktop picture');
+      else if (response.ok && response.headers.get('Content-Type')?.startsWith('image/jpeg')) {
+        const url = URL.createObjectURL(await response.blob());
+        const image = new Image();
+        image.src = url;
+        try {
+          await image.decode();
+          if (!active) { URL.revokeObjectURL(url); return; }
+          for (const eye of eyes) eye.style.backgroundImage = 'url(' + url + ')';
+          if (previousUrl) URL.revokeObjectURL(previousUrl);
+          previousUrl = url;
+        } catch { URL.revokeObjectURL(url); }
+        showHint(decodeURIComponent(response.headers.get('X-ClubHub-Hint') || ''),
+                 Number(response.headers.get('X-ClubHub-Progress')));
+      }
+    } catch { showHint('Waiting for the desktop host'); }
+    if (active) setTimeout(fetchFrame, Math.max(0, 1000 / 30 - (performance.now() - started)));
+  }
+
+  async function enter() {
+    waiting = false;
+    if (active || pairing) return;
+    pairing = true;
+    start.disabled = preview.disabled = true;
+    const code = token.slice(0, 6).toUpperCase();
+    let approved = false;
+    const deadline = Date.now() + 70000;
+    try {
+      while (Date.now() < deadline) {
+        const response = await fetch(route + '/pair', {
+          method: 'POST',
+          signal: AbortSignal.timeout(3500),
+          headers: { Authorization: 'Bearer ' + token }
+        });
+        if (response.status === 204) {
+          approved = true;
+          break;
+        }
+        if (response.status === 202)
+          status.textContent = 'On the desktop, check code ' + code + ' and select Approve this phone.';
+        else if (response.status === 409)
+          status.textContent = 'The desktop is busy pairing or already has a phone connected.';
+        else throw new Error('Pairing route unavailable');
+        await new Promise(resolve => setTimeout(resolve, 750));
+      }
+      if (!approved) status.textContent = 'Pairing timed out. Try again with the desktop menu open.';
+    } catch {
+      status.textContent = 'Could not reach the pairing endpoint. Check that ClubHub is hosting this link.';
+    } finally {
+      pairing = false;
+      start.disabled = preview.disabled = false;
+    }
+    if (!approved) return;
+    setup.hidden = true;
+    tools.hidden = false;
+    active = true;
+    showHint('Connecting…');
+    sendCommand('recenter');
+    inputTimer = setInterval(sendInput, 33);
+    sendInput();
+    fetchFrame();
+  }
+
+  start.addEventListener('click', async () => {
+    try {
+      if (!window.isSecureContext || !window.DeviceOrientationEvent) {
+        status.textContent = 'Motion tracking needs a supported mobile browser over HTTPS.';
+        return;
+      }
+      const permission = typeof DeviceOrientationEvent.requestPermission === 'function'
+        ? DeviceOrientationEvent.requestPermission() : Promise.resolve('granted');
+      requestFullscreen();
+      if (await permission !== 'granted') {
+        status.textContent = 'Motion permission was denied.';
+        return;
+      }
+      status.textContent = 'Waiting for motion. Tilt your phone slightly.';
+      waiting = true;
+      window.addEventListener('deviceorientation', updateOrientation);
+      if (orientation) enter();
+    } catch { status.textContent = 'The browser could not enable motion tracking.'; }
+  });
+
+  fullscreenButton.addEventListener('click', requestFullscreen);
+  preview.addEventListener('click', () => {
+    requestFullscreen();
+    orientation = [0, 0, 0, 1];
+    mouseMode = true;
+    enter();
+  });
+  document.addEventListener('pointermove', event => {
+    if (!mouseMode) return;
+    const yaw = (event.clientX / innerWidth - .5) * Math.PI * 1.5;
+    const pitch = (event.clientY / innerHeight - .5) * Math.PI * .83;
+    orientation = multiply(axis(1, yaw), axis(0, pitch));
+  });
+  tools.addEventListener('click', event => {
+    const action = event.target.dataset.command;
+    if (action) sendCommand(action);
+  });
+</script>
+</body>
+</html>

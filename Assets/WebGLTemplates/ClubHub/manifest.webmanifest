@@ -1,0 +1,10 @@
+{
+  "name": "ClubHub",
+  "short_name": "ClubHub",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["fullscreen", "standalone"],
+  "background_color": "#121d2e",
+  "theme_color": "#121d2e"
+}

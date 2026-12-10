@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.webmanifest">
+<title>ClubHub</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden}
+body{background:#121d2e;color:#fff9ea;font:16px system-ui}
+canvas{display:block;width:100%;height:100%;touch-action:none}
+#lobby{position:absolute;top:12px;left:12px;max-width:calc(100% - 24px);background:#233451;padding:12px;border-radius:12px}
+button,input{font:inherit;margin:2px;padding:7px;max-width:100%}button{background:#69c9af;color:#162739;border:0;border-radius:7px}
+.phone-vr #lobby{display:none!important}
+#status{margin:5px 0 0}.reticle{position:absolute;top:50%;width:13px;height:13px;border:2px solid white;
+border-radius:50%;transform:translate(-50%,-50%);pointer-events:none}
+#vr-ui.drawing .reticle{background:#fff;width:7px;height:7px}
+.hint{position:absolute;top:56%;width:45%;text-align:center;transform:translateX(-50%);pointer-events:none;text-shadow:0 1px 5px #000}
+.tracker-progress{position:absolute;top:63%;width:15%;height:6px;transform:translateX(-50%);accent-color:#69c9af;pointer-events:none}
+#phone-fullscreen{position:absolute;bottom:env(safe-area-inset-bottom,0px);right:8px}
+#recording-live{position:absolute;bottom:calc(44px + env(safe-area-inset-bottom, 0px));left:50%;transform:translateX(-50%);color:white;background:#9c2536;padding:4px 8px;border-radius:6px;pointer-events:none}
+#save-recording{position:absolute;bottom:12px;left:50%;transform:translateX(-50%);background:#69c9af;color:#162739;padding:8px;border-radius:7px}
+.left{left:25%}.right{left:75%}[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="unity-canvas" tabindex="0"></canvas>
+<section id="lobby">
+  <button id="phone">Start phone VR</button>
+  <input id="code" type="text" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" placeholder="Room code" aria-label="Room code">
+  <button id="join">Join room</button><button id="create">Create room</button>
+  <p id="status" role="status">Loading ClubHub…</p>
+</section>
+<button id="phone-fullscreen" hidden>Enter fullscreen</button>
+<div id="vr-ui" hidden>
+  <div class="reticle left"></div><div class="reticle right"></div>
+  <div class="hint left"></div><div class="hint right"></div>
+  <progress class="tracker-progress left" aria-label="Loading MediaPipe" hidden></progress>
+  <progress class="tracker-progress right" aria-hidden="true" hidden></progress>
+</div>
+<span id="recording-live" role="status" hidden>Recording</span>
+<a id="save-recording" hidden>Save recording</a>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const canvas = byId('unity-canvas');
+const status = byId('status');
+const lobby = byId('lobby');
+const hints = Array.from(document.querySelectorAll('.hint'));
+const vrUi = byId('vr-ui');
+const trackerBars = document.querySelectorAll('.tracker-progress');
+const hub = 'https://clubhub-gamehub.masd63812.workers.dev';
+let unity, socket, room, lastPose, latestPose, poseSentAt = 0, playerCount = 0;
+let recording, recordingUrl, motionAllowed = false;
+let floatingCamera = false, preparingRecording = false;
+let roomFeedback = '', roomFeedbackUntil = 0;
+let trackerVideo, trackerStream, handDetector, trackerFrame = 0;
+
+const state = window.clubHubWeb = {
+  motion: null,
+  recenter: false,
+  sendPose(x, y, z, yaw, pitch, roll, scene) {
+    latestPose = {type:'pose', x, y, z, yaw, pitch, roll, scene};
+    if (!socket || socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 8192) return;
+    const message = JSON.stringify(latestPose);
+    if (message === lastPose && performance.now() - poseSentAt < 2000) return;
+    lastPose = message;
+    poseSentAt = performance.now();
+    socket.send(message);
+  },
+  updateGaze(label, percent) {
+    vrUi.classList.toggle('drawing', label === 'White marker');
+    const text = performance.now() < roomFeedbackUntil ? roomFeedback :
+      (percent ? label + ' · ' + percent + '%' : label);
+    for (const hint of hints) hint.textContent = text;
+  },
+  roomTrackerState: 0,
+  roomHand: null,
+  isRecording: () => recording?.state === 'recording',
+  setFloatingCamera(available) {
+    if (!available && state.floatingFrame && recording?.state === 'recording') recording.stop();
+    floatingCamera = available;
+  },
+  toggleRecording,
+  startRoomTracker,
+  stopRoomTracker: stopRoomCamera,
+  joinTrackedRoom(code) {
+    roomCode.value = code;
+    join(code);
+  },
+  leave() {
+    const current = socket;
+    socket = null;
+    if (current) current.close();
+    sendToGame({type:'disconnected'});
+    lobby.hidden = !!state.motion;
+    status.textContent = 'Left the room.';
+  }
+};
+async function toggleRecording() {
+  if (preparingRecording) return;
+  if (recording) {
+    if (recording.state === 'recording') recording.stop();
+    return;
+  }
+  if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) {
+    showRoomFeedback('Recording is unavailable in this browser.');
+    return;
+  }
+  preparingRecording = true;
+  const thirdPerson = floatingCamera;
+  const output = document.createElement('canvas');
+  output.width = thirdPerson ? 640 : 1280;
+  output.height = thirdPerson ? 360 : 720;
+  const context = output.getContext('2d', {alpha:false});
+  const chunks = [];
+  let stream, mic, recorder, timer, limit;
+  let failed = false;
+  function draw() {
+    const eyeWidth = Math.floor(canvas.width / 2);
+    const width = Math.min(eyeWidth, canvas.height * 16 / 9);
+    const height = width * 9 / 16;
+    context.drawImage(canvas, (eyeWidth - width) / 2, (canvas.height - height) / 2,
+      width, height, 0, 0, output.width, output.height);
+  }
+  function cleanUp() {
+    clearInterval(timer);
+    clearTimeout(limit);
+    stream?.getTracks().forEach(track => track.stop());
+    mic?.getTracks().forEach(track => track.stop());
+    state.floatingFrame = state.floatingPixels = state.drawFloatingFrame = null;
+    recording = null;
+    byId('recording-live').hidden = true;
+  }
+  try {
+    if (thirdPerson) {
+      showRoomFeedback('Allow microphone access to record your voice.');
+      mic = await navigator.mediaDevices.getUserMedia({video:false,audio:true});
+      if (!floatingCamera) { cleanUp(); return; }
+      const frame = context.createImageData(output.width, output.height);
+      const source = document.createElement('canvas');
+      source.width = output.width;
+      source.height = output.height;
+      const frameContext = source.getContext('2d');
+      context.setTransform(1, 0, 0, -1, 0, output.height);
+      state.floatingFrame = frame;
+      state.floatingPixels = new Uint8Array(frame.data.buffer);
+      state.drawFloatingFrame = () => {
+        frameContext.putImageData(frame, 0, 0);
+        context.drawImage(source, 0, 0);
+      };
+    } else draw();
+    stream = output.captureStream(thirdPerson ? 15 : 30);
+    for (const track of mic?.getAudioTracks() ?? []) stream.addTrack(track);
+    const mimeType = ['video/mp4', 'video/webm;codecs=vp8', 'video/webm']
+      .find(type => MediaRecorder.isTypeSupported(type));
+    recorder = new MediaRecorder(stream, {...(mimeType && {mimeType}), videoBitsPerSecond: 2500000});
+    recorder.ondataavailable = event => { if (event.data.size) chunks.push(event.data); };
+    recorder.onerror = () => {
+      failed = true;
+      showRoomFeedback('Recording failed.');
+    };
+    recorder.onstop = () => {
+      cleanUp();
+      if (failed || !chunks.length) return;
+      const type = recorder.mimeType || chunks[0].type;
+      if (recordingUrl) URL.revokeObjectURL(recordingUrl);
+      recordingUrl = URL.createObjectURL(new Blob(chunks, {type}));
+      const save = byId('save-recording');
+      save.href = recordingUrl;
+      save.download = 'ClubHub-' + Date.now() + (type.startsWith('video/mp4') ? '.mp4' : '.webm');
+      save.hidden = false;
+      showRoomFeedback('Recording ready to save.');
+    };
+    recorder.start(1000);
+    recording = recorder;
+    byId('recording-live').hidden = false;
+    if (!thirdPerson) timer = setInterval(draw, 1000 / 30);
+    limit = setTimeout(() => { if (recorder.state === 'recording') recorder.stop(); }, 300000);
+    showRoomFeedback('Recording started. Use the menu to stop.');
+  } catch (error) {
+    cleanUp();
+    showRoomFeedback(thirdPerson && error.name === 'NotAllowedError'
+      ? 'Allow microphone access to start the camera recording.'
+      : 'Could not start recording in this browser.');
+  } finally { preparingRecording = false; }
+}
+
+function showRoomFeedback(message) {
+  roomFeedback = message;
+  roomFeedbackUntil = performance.now() + 5500;
+}
+
+function stopRoomCamera() {
+  cancelAnimationFrame(trackerFrame);
+  trackerStream?.getTracks().forEach(track => track.stop());
+  if (trackerVideo) trackerVideo.srcObject = null;
+  trackerStream = null;
+  state.roomHand = null;
+  state.handJoints = [];
+  state.roomTrackerState = 0;
+}
+
+async function loadHandDetector() {
+    if (!handDetector) {
+      const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0';
+      const { FilesetResolver, HandLandmarker } = await import(base + '/vision_bundle.mjs');
+      const runtime = await FilesetResolver.forVisionTasks(base + '/wasm');
+      const modelAssetPath = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+      const options = { baseOptions: { modelAssetPath }, runningMode: 'VIDEO', numHands: 2 };
+      try {
+        handDetector = await HandLandmarker.createFromOptions(runtime, {
+          ...options, baseOptions: { modelAssetPath, delegate: 'GPU' }
+        });
+      } catch {
+        handDetector = await HandLandmarker.createFromOptions(runtime, options);
+      }
+    }
+}
+
+async function startRoomTracker() {
+  if (state.roomTrackerState >= 1) return;
+  roomFeedbackUntil = 0;
+  state.roomTrackerState = 1;
+  for (const bar of trackerBars) bar.hidden = false;
+  try {
+    trackerStream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30, max: 30 } }
+    });
+    trackerVideo = document.createElement('video');
+    trackerVideo.playsInline = true;
+    trackerVideo.muted = true;
+    trackerVideo.srcObject = trackerStream;
+    await trackerVideo.play();
+    await loadHandDetector();
+    if (!trackerStream) return;
+    state.roomTrackerState = 2;
+    let lastSample = 0, lastVideoTime = -1;
+    function sample(now) {
+      if (now - lastSample > 300) { state.roomHand = null; state.handJoints = []; }
+      if (trackerVideo.readyState >= 2 && now - lastSample >= 66 && trackerVideo.currentTime !== lastVideoTime) {
+        lastSample = now;
+        lastVideoTime = trackerVideo.currentTime;
+        const hands = handDetector.detectForVideo(trackerVideo, now).landmarks;
+        state.handJoints = hands;
+        const hand = hands[0];
+        state.roomHand = hand ? { x: hand[8].x, y: hand[8].y } : null;
+      }
+      trackerFrame = requestAnimationFrame(sample);
+    }
+    trackerFrame = requestAnimationFrame(sample);
+  } catch (error) {
+    stopRoomCamera();
+    state.roomTrackerState = -1;
+    showRoomFeedback(error.name === 'NotAllowedError' ? 'Allow camera access to use the keypad.' : 'Hand tracker could not start. Try Join room again.');
+    console.error(error);
+  } finally {
+    for (const bar of trackerBars) bar.hidden = true;
+  }
+}
+window.addEventListener('pagehide', () => {
+  stopRoomCamera();
+  if (recording?.state === 'recording') recording.stop();
+});
+function sendToGame(packet) {
+  unity?.SendMessage('ClubHub Web Bridge', 'ReceiveGameHub', typeof packet === 'string' ? packet : JSON.stringify(packet));
+}
+function join(code) {
+  if (!unity) { status.textContent = 'Wait for ClubHub to load.'; return; }
+  if (!/^\d{4}$/.test(code)) { status.textContent = 'Enter a four-digit room code.'; return; }
+  if (socket) state.leave();
+  room = code;
+  playerCount = 0;
+  status.textContent = 'Connecting to room ' + room + '…';
+  if (state.motion) showRoomFeedback(status.textContent);
+  let lastCount = 0;
+  const current = socket = new WebSocket(hub.replace('https:', 'wss:') + '/api/rooms/' + code + '/socket');
+  current.addEventListener('open', () => {
+    lastPose = null;
+    if (latestPose) state.sendPose(latestPose.x, latestPose.y, latestPose.z, latestPose.yaw, latestPose.pitch, latestPose.roll, latestPose.scene);
+  });
+  current.addEventListener('message', event => {
+    if (socket !== current) return;
+    let packet;
+    try { packet = JSON.parse(event.data); } catch { return; }
+    if (typeof packet.count === 'number' && packet.count !== lastCount) {
+      lastCount = playerCount = packet.count;
+      status.textContent = 'Room ' + code + ' · ' + playerCount + ' online';
+      if (state.motion && packet.type === 'welcome') showRoomFeedback(status.textContent);
+    }
+    sendToGame(event.data);
+  });
+  current.addEventListener('close', () => {
+    if (socket !== current) return;
+    socket = null;
+    sendToGame({type:'disconnected'});
+    lobby.hidden = !!state.motion;
+    status.textContent = 'Connection closed. Check the room code or join again.';
+    if (state.motion) showRoomFeedback(status.textContent);
+  });
+}
+const roomCode = byId('code');
+roomCode.addEventListener('input', () => {
+  roomCode.value = roomCode.value.replace(/[^0-9]/g, '').slice(0, 4);
+});
+// Install before the Unity loader so the player cannot swallow native text entry.
+for (const eventName of ['keydown', 'keypress', 'keyup']) {
+  window.addEventListener(eventName, event => {
+    if (event.target !== roomCode) return;
+    if (eventName === 'keydown' && event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      join(roomCode.value);
+    }
+    event.stopImmediatePropagation();
+  }, true);
+}
+byId('join').onclick = () => join(roomCode.value);
+canvas.addEventListener('pointerdown', () => canvas.focus({preventScroll:true}));
+byId('create').onclick = async () => {
+  if (!unity) { status.textContent = 'Wait for ClubHub to load.'; return; }
+  byId('create').disabled = true;
+  try {
+    const response = await fetch(hub + '/api/rooms', {method:'POST'});
+    if (!response.ok) throw new Error();
+    const {code} = await response.json();
+    byId('code').value = code;
+    join(code);
+  } catch { status.textContent = 'Could not create a room. Try again.'; }
+  finally { byId('create').disabled = false; }
+};
+
+const axis = (i, angle) => {
+  const q = [0,0,0,Math.cos(angle/2)];
+  q[i] = Math.sin(angle/2);
+  return q;
+};
+const mul = ([x,y,z,w],[a,b,c,d]) => [
+  w*a+x*d+y*c-z*b, w*b-x*c+y*d+z*a, w*c+x*b-y*a+z*d, w*d-x*a-y*b-z*c
+];
+function track(event) {
+  if (![event.alpha,event.beta,event.gamma].every(Number.isFinite)) return;
+  const r = Math.PI / 180;
+  const angle = screen.orientation?.angle ?? window.orientation ?? 0;
+  let q = mul(axis(1,event.alpha*r),axis(0,event.beta*r));
+  q = mul(mul(mul(q,axis(2,-event.gamma*r)),axis(0,-Math.PI/2)),axis(2,-angle*r));
+  if (!state.motion) {
+    state.recenter = true;
+    document.body.classList.add('phone-vr');
+    lobby.hidden = true;
+    vrUi.hidden = false;
+  }
+  state.motion = [-q[0],-q[1],q[2],q[3]];
+}
+byId('phone').onclick = async () => {
+  if (!unity) { status.textContent = 'Wait for ClubHub to load.'; return; }
+  const motion = window.DeviceOrientationEvent;
+  if (!motion) { status.textContent = 'This browser has no motion sensor access.'; return; }
+  try {
+    const permission = motion.requestPermission ? motion.requestPermission() : Promise.resolve('granted');
+    if (await permission !== 'granted') { status.textContent = 'Motion permission was denied.'; return; }
+    motionAllowed = true;
+    if (document.fullscreenEnabled && !document.fullscreenElement) {
+      try { await document.documentElement.requestFullscreen(); }
+      catch { byId('phone-fullscreen').hidden = false; }
+    } else if (!document.fullscreenEnabled && !navigator.standalone &&
+               !matchMedia('(display-mode: standalone)').matches) {
+      showRoomFeedback('To hide the browser bar, open ClubHub from your Home Screen.');
+    }
+    status.textContent = 'Turn sideways and move your phone slightly.';
+    window.addEventListener('deviceorientation', track);
+  } catch { status.textContent = 'Could not start motion tracking.'; }
+};
+
+document.addEventListener('fullscreenchange', () => {
+  byId('phone-fullscreen').hidden = !motionAllowed || !!document.fullscreenElement || !document.fullscreenEnabled;
+});
+
+byId('phone-fullscreen').onclick = async () => {
+  if (!motionAllowed) return;
+  try {
+    await document.documentElement.requestFullscreen();
+    byId('phone-fullscreen').hidden = true;
+    if (state.motion) lobby.hidden = true;
+  } catch {
+    byId('phone-fullscreen').hidden = true;
+    showRoomFeedback('To hide the browser bar, open ClubHub from your Home Screen.');
+  }
+};
+
+const loader = document.createElement('script');
+loader.src = 'Build/{{{ LOADER_FILENAME }}}';
+loader.onload = () => createUnityInstance(canvas, {
+  dataUrl: 'Build/{{{ DATA_FILENAME }}}',
+  frameworkUrl: 'Build/{{{ FRAMEWORK_FILENAME }}}',
+  codeUrl: 'Build/{{{ CODE_FILENAME }}}',
+  webglContextAttributes: { preserveDrawingBuffer: true },
+  streamingAssetsUrl: 'StreamingAssets',
+  devicePixelRatio: Math.min(devicePixelRatio, 1.5),
+  companyName: 'ClubHub',
+  productName: 'ClubHub',
+  productVersion: '{{{ PRODUCT_VERSION }}}'
+}, progress => { status.textContent = 'Loading ClubHub · ' + Math.round(progress * 100) + '%'; })
+.then(instance => {
+  unity = instance;
+  status.textContent = 'Play solo, create a room, or join by code.';
+  if (document.activeElement === document.body) canvas.focus({preventScroll:true});
+})
+.catch(() => { status.textContent = 'ClubHub could not load.'; });
+loader.onerror = () => { status.textContent = 'The Unity build files are unavailable.'; };
+document.body.appendChild(loader);
+</script>
+</body>
+</html>
