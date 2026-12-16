@@ -6,6 +6,19 @@ namespace ClubHub
     internal static class ClubHubWorldUI
     {
         static Sprite panel, button;
+#if UNITY_ANDROID
+        static Material panelMaterial;
+#endif
+
+        internal static TextMesh Caption(Transform parent, string name, float y, float size, Color color)
+        {
+            var label = new GameObject(name);
+            label.transform.SetParent(parent, false);
+            label.transform.localPosition = new Vector3(0,y,0);
+            var text = ClubHubSign.AddText(label, size);
+            text.color = color;
+            return text;
+        }
 
         static Sprite Slice(Rect pixels)
         {
@@ -36,6 +49,11 @@ namespace ClubHub
             surface.transform.SetParent(parent, false);
             surface.transform.localPosition = position;
             surface.sprite = sprite;
+#if UNITY_ANDROID
+            // Write depth inside the frame so signs across the room cannot draw over the menu.
+            if (!panelMaterial) panelMaterial = new Material(Resources.Load<Shader>("ClubHubScenery"));
+            surface.sharedMaterial = panelMaterial;
+#endif
             Vector3 size = sprite.bounds.size;
             surface.transform.localScale = new Vector3(width / size.x, height / size.y, 1);
             surface.shadowCastingMode = ShadowCastingMode.Off;

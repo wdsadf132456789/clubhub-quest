@@ -36,8 +36,14 @@ Shader "ClubHub/World Text"
 
             half4 Frag(Varyings input) : SV_Target
             {
-                return half4(input.color.rgb, input.color.a *
-                    SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, input.uv).a);
+                // MSAA only covers the quad edge. Filter the glyph within the pixel too.
+                float2 dx = ddx(input.uv) * .25;
+                float2 dy = ddy(input.uv) * .25;
+                half coverage = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, input.uv-dx-dy).a
+                              + SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, input.uv+dx-dy).a
+                              + SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, input.uv-dx+dy).a
+                              + SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, input.uv+dx+dy).a;
+                return half4(input.color.rgb, input.color.a * (.25h * coverage));
             }
             ENDHLSL
         }

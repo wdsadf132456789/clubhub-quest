@@ -14,11 +14,13 @@ namespace ClubHub
         static Material Material(string name) =>
             Resources.Load<Material>("ClubHubSpawn" + name);
 
-        internal static void Spawn(int index, Vector3 position, Scene scene)
+        internal static void Spawn(int index, Vector3 position, Scene scene, Vector3 facing = default)
         {
             spawned.RemoveAll(item => !item);
             if (spawned.Count >= 24) return;
-            spawned.Add(Create(index, position, scene));
+            var item = Create(index, position, scene);
+            if (index == 7 && facing.sqrMagnitude > .01f) item.transform.rotation = Quaternion.LookRotation(facing);
+            spawned.Add(item);
         }
 
         internal static void AddDeskApple(Scene scene)
@@ -38,10 +40,17 @@ namespace ClubHub
             root.transform.position = position;
             if (index == 7)
             {
-                Part(root, PrimitiveType.Capsule, Vector3.up * .39f, new Vector3(.43f,.36f,.32f), "Blue");
-                Part(root, PrimitiveType.Sphere, Vector3.up * .90f, Vector3.one * .35f, "Gold");
-                foreach (float x in new[] { -.052f, .052f })
-                    Part(root, PrimitiveType.Sphere, new Vector3(x,.93f,.155f), Vector3.one * .042f, "Dark", false);
+                var dummy = new GameObject("Mannequin");
+                dummy.transform.SetParent(root.transform, false);
+                dummy.transform.localPosition = Vector3.up * .9f;
+                dummy.AddComponent<ClubHubLocalAvatar>().Initialize(AvatarLook.Read());
+                var head = root.AddComponent<SphereCollider>();
+                head.center = Vector3.up * .9f;
+                head.radius = .15f;
+                var torso = root.AddComponent<CapsuleCollider>();
+                torso.center = Vector3.up * .43f;
+                torso.radius = .2f;
+                torso.height = .56f;
                 return root;
             }
 

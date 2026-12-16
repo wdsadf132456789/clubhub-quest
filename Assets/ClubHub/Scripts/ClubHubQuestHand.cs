@@ -62,6 +62,24 @@ namespace ClubHub
             }
         }
 
+        internal void CurlAround(Rigidbody target)
+        {
+            if (!target || !model.gameObject.activeSelf || !wrist) return;
+            for (int i = 0; i < bones.Length; i++)
+            {
+                var bone = bones[i];
+                if (!bone || axes[i] == Vector3.zero) continue;
+                Vector3 direction = bone.TransformDirection(axes[i]);
+                Vector3 towardObject = target.worldCenterOfMass - bone.position;
+                Vector3 bend = Vector3.ProjectOnPlane(towardObject, direction);
+                if (bend.sqrMagnitude < .000001f) continue;
+                Vector3 axis = Vector3.Cross(direction, bend).normalized;
+                float angle = Mathf.Min(Vector3.Angle(direction, towardObject),
+                    (i < 3 ? 15f : 34f) * (i % 3 == 0 ? 1f : .8f));
+                bone.rotation = Quaternion.AngleAxis(angle, axis) * bone.rotation;
+            }
+        }
+
         internal static XRHandSubsystem FindRunningSubsystem()
         {
             SubsystemManager.GetSubsystems(Subsystems);

@@ -19,11 +19,16 @@ namespace ClubHub
         [SerializeField] Transform rightHand;
         CharacterController body;
         Rigidbody held;
+        readonly Collider[] bodyOverlap = new Collider[16];
+        float nextBodyScan;
+        bool wasFire;
         bool heldGravity, remoteHold;
         bool vr, smoothTurn, wasGrip, wasTrigger, turnLatched;
         float pitch, vertical;
-        Vector3 lastHand;
-        Vector3 handVelocity;
+        readonly Vector3[] throwPositions = new Vector3[12];
+        readonly double[] throwTimes = new double[12];
+        int throwCount, throwNext;
+        bool throwingWithPinch;
         Vector3 grabOffset;
         string boardKey, boardText;
         ClubHubInteractable activeBoard;
@@ -48,6 +53,7 @@ namespace ClubHub
             body.enabled = false;
             transform.position = new Vector3(-2 + (int)(slot % 4) * 2, .08f, slot % 8 < 4 ? -8.7f : -10.1f);
             body.enabled = true;
+            nextBodyScan = 0;
             vertical = 0f;
         }
 
@@ -71,7 +77,10 @@ namespace ClubHub
 #endif
             Application.targetFrameRate = 60;
 #if UNITY_ANDROID
+            // Honor the maple texture's anisotropy at shallow viewing angles.
+            QualitySettings.anisotropicFiltering = AnisotropicFiltering.Enable;
             moveWithRightStick = PlayerPrefs.GetInt("ClubHub.MoveWithRightStick") == 1;
+            questGravity = Mathf.Clamp(PlayerPrefs.GetFloat("ClubHub.QuestGravity", 1f), .5f, 2f);
 #endif
             smoothTurn = PlayerPrefs.GetInt("ClubHub.SmoothTurn") == 1;
 #if CLUBHUB_PCVR || UNITY_ANDROID
@@ -89,7 +98,14 @@ namespace ClubHub
                     var inputs = new List<XRInputSubsystem>();
                     SubsystemManager.GetSubsystems(inputs);
                     foreach (var input in inputs) input.TrySetTrackingOriginMode(TrackingOriginModeFlags.Floor);
-                    if (vr) AddVRVisuals();
+                    if (vr)
+                    {
+                        AddVRVisuals();
+#if UNITY_ANDROID
+                        if (gameObject.scene.name == "ClubCenter")
+                            playground = ClubHubQuestPlayground.InScene(gameObject.scene);
+#endif
+                    }
                     Application.targetFrameRate = -1;
                 }
             }
@@ -100,7 +116,9 @@ namespace ClubHub
                 "OpenXR did not start. Desktop controls are active.";
 #endif
 #endif
+#if !UNITY_ANDROID
             if (!vr) ApplyGraphics(PlayerPrefs.GetInt("ClubHub.LowGraphics", 1) == 1);
+#endif
             SetMenu(false);
             yield break;
         }
@@ -108,6 +126,7 @@ namespace ClubHub
         void Update()
         {
             if (!body) return;
+            IgnorePropCollisions();
 #if UNITY_WEBGL && !UNITY_EDITOR
             if (ClubHubWebClient.Drive(this))
 #elif !UNITY_ANDROID
@@ -148,7 +167,8 @@ namespace ClubHub
             if (keyboard.eKey.wasPressedThisFrame) Interact(ray);
             if (mouse.leftButton.wasPressedThisFrame)
             {
-                if (held) Release(view.transform.forward * 3);
+                if (held && ClubHubRange.IsBlaster(held)) ClubHubRange.Fire(held, ray);
+                else if (held) Release(view.transform.forward * 3);
                 else Grab(ray, 3f);
             }
             if (mouse.rightButton.wasPressedThisFrame) Release(view.transform.forward * 8);
@@ -160,18 +180,91 @@ namespace ClubHub
         float nextHandLookup, stretchStart;
         bool moveWithRightStick, settingsStickLatched;
         int settingsSelection;
-        TextMesh questSettings;
-        Transform questTorso;
+        TextMesh questSettings, settingsTitle, settingsHint;
+        ClubHubLocalAvatar questAvatar;
+        ClubHubWardrobe wardrobe;
+        ClubHubGameHub gameHub;
+        ClubHubRoomMenu roomMenu;
+        int roomRevision;
+        bool avatarSettings, roomSettings;
         TextMesh sleepPrompt;
         Collider bedCollider;
         bool wasSleepPressed, sleeping;
         Material sleepMaterial;
 
-        void UpdateQuestTorso()
+        ClubHubQuestPlayground playground;
+        bool leftClimbing, rightClimbing, lastClimbLeft, lastClimbRight, ridingSwing, lastSwingButton;
+        Vector3 leftClimbAnchor, rightClimbAnchor, lastSwingSeat;
+
+        bool UpdateQuestPlayground(Device left, Device right, Vector2 leftStick)
         {
-            Vector3 forward = Vector3.ProjectOnPlane(view.transform.forward, Vector3.up);
-            if (forward.sqrMagnitude > .02f) questTorso.rotation = Quaternion.LookRotation(forward);
-            questTorso.position = view.transform.position - Vector3.up * .52f - questTorso.forward * .075f;
+            if (!playground) return false;
+
+            bool leftTrigger = left.isValid && Pressed(left, CommonUsages.triggerButton);
+            bool rightTrigger = right.isValid && Pressed(right, CommonUsages.triggerButton);
+            bool swingButton = left.isValid && Pressed(left, CommonUsages.primaryButton);
+            bool nearSwing = playground.ShowPrompt(view.transform.position, ridingSwing, menu);
+            bool pressedX = swingButton && !lastSwingButton && !menu;
+            lastSwingButton = swingButton;
+
+            if (pressedX && (nearSwing || ridingSwing))
+            {
+                ridingSwing = !ridingSwing;
+                if (ridingSwing)
+                {
+                    Release(Vector3.zero);
+                    leftClimbing = rightClimbing = false;
+                    lastSwingSeat = playground.Seat;
+                    Vector3 feet = transform.position;
+                    Vector3 head = view.transform.position;
+                    Vector3 move = lastSwingSeat - new Vector3(head.x, feet.y, head.z);
+                    body.Move(move - Vector3.up * .32f);
+                }
+                else
+                {
+                    playground.Park();
+                    body.Move(Vector3.forward * .55f);
+                }
+            }
+
+            bool attachLeft = leftTrigger && !lastClimbLeft;
+            bool attachRight = rightTrigger && !lastClimbRight;
+            lastClimbLeft = leftTrigger;
+            lastClimbRight = rightTrigger;
+
+            if (ridingSwing)
+            {
+                Vector3 seat = playground.Pump(menu ? 0f : leftStick.y);
+                body.Move(seat - lastSwingSeat);
+                lastSwingSeat = seat;
+                vertical = 0f;
+                return true;
+            }
+
+            leftClimbing &= leftTrigger && !menu;
+            rightClimbing &= rightTrigger && !menu;
+            if (!menu && !held)
+            {
+                if (attachLeft && playground.CanGrip(leftHand.position))
+                {
+                    leftClimbing = true;
+                    leftClimbAnchor = leftHand.position;
+                }
+                if (attachRight && playground.CanGrip(rightHand.position))
+                {
+                    rightClimbing = true;
+                    rightClimbAnchor = rightHand.position;
+                }
+            }
+            if (!leftClimbing && !rightClimbing) return false;
+
+            Vector3 pull = Vector3.zero;
+            if (leftClimbing) pull += leftClimbAnchor - leftHand.position;
+            if (rightClimbing) pull += rightClimbAnchor - rightHand.position;
+            if (leftClimbing && rightClimbing) pull *= .5f;
+            body.Move(Vector3.ClampMagnitude(pull, 4f * Time.deltaTime));
+            vertical = 0f;
+            return true;
         }
 
         bool UpdateQuestSleep(Device left)
@@ -224,50 +317,220 @@ namespace ClubHub
         }
 
 
+        bool questSpawnMenu, gravityStickLatched, wasQuestJump;
+        float questGravity = 1f;
+        string questSpawnMessage;
+
+        ClubHubInteractable closet, pulling;
+        float pullStart, pullValue;
+        internal void BeginPull(ClubHubInteractable drawer)
+        {
+            pulling=drawer;
+            pullStart=drawer.transform.parent.InverseTransformPoint(rightHand.position).z;
+            pullValue=drawer.DrawerOpening;
+        }
+
+        internal void OpenCloset(ClubHubInteractable cabinet)
+        {
+            SetMenu(true);
+            closet=cabinet;
+            closet.SetOpen(true);
+            avatarSettings=true;
+            wardrobe.Open(questAvatar);
+            RefreshQuestMenu();
+        }
+
+        const string Keys="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+        bool editingName,keyLatch;
+        int keyIndex;
+        string draft;
+        void NameInput(Vector2 stick,bool confirm,bool back)
+        {
+            if (stick.sqrMagnitude<.09f) keyLatch=false;
+            if(back) editingName=false;
+            else if(confirm)
+            {
+                if(keyIndex==39 && draft.Length>0)
+                {
+                    ClubHubGameHub.DisplayName=draft;
+                    editingName=false;
+                }
+                else if(keyIndex==38 && draft.Length>0) draft=draft.Substring(0,draft.Length-1);
+                else if(keyIndex<Keys.Length && draft.Length<14) draft+=Keys[keyIndex];
+            }
+            else if(!keyLatch && stick.sqrMagnitude>.42f)
+            {
+                keyLatch=true;
+                int step=Mathf.Abs(stick.x)>Mathf.Abs(stick.y) ? (stick.x>0?1:-1) : (stick.y>0?-8:8);
+                keyIndex=(keyIndex+40+step)%40;
+            }
+            else return;
+            settingsStickLatched=true;
+            RefreshQuestMenu();
+        }
+
         void UpdateQuestSettings(Vector2 stick, bool confirm)
         {
+            bool redraw = confirm || gameHub.Revision != roomRevision;
+            int rows = questSpawnMenu ? ClubHubSpawnCatalog.Names.Length + 1 : 8;
             if (Mathf.Abs(stick.y) < .25f) settingsStickLatched = false;
             if (!settingsStickLatched && Mathf.Abs(stick.y) > .65f)
             {
-                settingsSelection = 1 - settingsSelection;
+                settingsSelection = (settingsSelection + (stick.y < 0 ? 1 : rows - 1)) % rows;
                 settingsStickLatched = true;
+                redraw = true;
             }
 
-            if (confirm)
+            if (Mathf.Abs(stick.x) < .25f) gravityStickLatched = false;
+            if (!questSpawnMenu && settingsSelection == 4 &&
+                !gravityStickLatched && Mathf.Abs(stick.x) > .65f)
+            {
+                questGravity = Mathf.Clamp(questGravity + Mathf.Sign(stick.x) * .25f, .5f, 2f);
+                PlayerPrefs.SetFloat("ClubHub.QuestGravity", questGravity);
+                PlayerPrefs.Save();
+                gravityStickLatched = true;
+                redraw = true;
+            }
+
+            if (confirm && questSpawnMenu)
+            {
+                if (settingsSelection == ClubHubSpawnCatalog.Names.Length)
+                {
+                    questSpawnMenu = false;
+                    settingsSelection = 3;
+                }
+                else
+                {
+                    var forward = Vector3.ProjectOnPlane(view.transform.forward, Vector3.up).normalized;
+                    var origin = view.transform.position;
+                    var position = origin + forward * 1.25f;
+                    if (forward == Vector3.zero ||
+                        Physics.SphereCast(origin, .25f, forward, out _, 1.25f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore) ||
+                        !Physics.Raycast(position, Vector3.down, out var surface, 3f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+                        questSpawnMessage = "Face a clear spot to spawn";
+                    else
+                    {
+                        bool npc = ClubHubSpawnCatalog.Names[settingsSelection] == "NPC";
+                        ClubHubSpawnCatalog.Spawn(settingsSelection, surface.point + Vector3.up * (npc ? 0f : .25f), gameObject.scene, -forward);
+                        questSpawnMessage = "";
+                    }
+                }
+            }
+            else if (confirm)
             {
                 switch (settingsSelection)
                 {
                     case 0:
                         moveWithRightStick = !moveWithRightStick;
                         PlayerPrefs.SetInt("ClubHub.MoveWithRightStick", moveWithRightStick ? 1 : 0);
+                        PlayerPrefs.Save();
                         break;
                     case 1:
+                        editingName=true;
+                        draft=ClubHubGameHub.DisplayName;
+                        keyIndex=39;
+                        keyLatch=true;
+                        break;
+                    case 2:
+                        ClubHubMusic.Cycle();
+                        break;
+                    case 3:
+                        questSpawnMenu = true;
+                        questSpawnMessage = "";
+                        settingsSelection = 0;
+                        break;
+                    case 5:
+                        roomSettings = true;
+                        roomMenu.Open(gameHub,this);
+                        break;
+                    case 6:
+                        gameHub.CycleVoice();
+                        break;
+                    case 7:
                         SetMenu(false);
                         return;
                 }
-                PlayerPrefs.Save();
             }
 
-            var movement = moveWithRightStick ? "Right stick" : "Left stick";
-            questSettings.text = $"ClubHub Settings\n\n{(settingsSelection == 0 ? "> " : "  ")}Move: {movement}\n" +
-                $"{(settingsSelection == 1 ? "> " : "  ")}Return to game\n\nStick: Select   Trigger: Confirm";
+            if (redraw) RefreshQuestMenu();
         }
-        Vector3 stretchScale;
-        bool leftWasPinched, stretching;
 
-        void UpdateQuestStretch(bool leftPinch, bool rightPinch)
+        void RefreshQuestMenu()
         {
-            if (!held || remoteHold || (rooms && rooms.Listening) || !rightPinch || !leftPinch)
+            wardrobe.gameObject.SetActive(avatarSettings);
+            roomRevision = gameHub.Revision;
+            roomMenu.gameObject.SetActive(roomSettings);
+            bool subMenu = avatarSettings || roomSettings;
+            settingsTitle.gameObject.SetActive(!subMenu);
+            settingsHint.gameObject.SetActive(!subMenu);
+            if (subMenu)
             {
-                if (stretching && held) grabOffset = rightHand.InverseTransformPoint(held.position);
-                stretching = false;
+                questSettings.text = "";
+                return;
+            }
+            string Row(int i, string label) => (settingsSelection == i
+                ? "<color=#79FDE3>›  " + label + "  ‹</color>" : label) + "\n";
+            var hint = "Stick to select     •     Trigger to confirm";
+            string options;
+            if(editingName)
+            {
+                settingsTitle.text=draft+"_";
+                options="";
+                for(int i=0;i<40;i++)
+                {
+                    string key=i==39 ? "OK" : i==38 ? "DEL" : Keys[i].ToString();
+                    options+=(i==keyIndex ? "<color=#79FDE3>["+key+"]</color>" : " "+key+" ")+(i%8==7 ? "\n" : "   ");
+                }
+                hint="Stick to move   •   Trigger to type   •   OK saves   •   B cancels";
+            }
+            else if (questSpawnMenu)
+            {
+                settingsTitle.text = "SPAWN ITEMS";
+                options = "";
+                for (int i = 0; i < ClubHubSpawnCatalog.Names.Length; i++)
+                    options += Row(i, ClubHubSpawnCatalog.Names[i]);
+                options += Row(ClubHubSpawnCatalog.Names.Length, "Back");
+                if (!string.IsNullOrEmpty(questSpawnMessage)) hint = questSpawnMessage;
+            }
+            else
+            {
+                var movement = moveWithRightStick ? "Right stick" : "Left stick";
+                int gravityStep = Mathf.RoundToInt((questGravity - .5f) * 4f);
+                string slider = new string('-', gravityStep) + "|" + new string('-', 6 - gravityStep);
+                settingsTitle.text = "CLUBHUB   /   SETTINGS";
+                if (settingsSelection == 4) hint = "Move the stick left or right to adjust gravity";
+                string room = gameHub.Online ? $"Rooms   /   {gameHub.Code}   ({gameHub.Count}/8)" :
+                    gameHub.Connecting ? "Rooms   /   Connecting..." : "Rooms   /   Multiplayer";
+                options = Row(0, "Move: " + movement) +
+                    Row(1, "Nameplate   /   " + ClubHubGameHub.DisplayName) + Row(2, ClubHubMusic.Label) + Row(3, "Spawn items") +
+                    Row(4, $"Gravity  [{slider}]  {questGravity:P0}") + Row(5, room) + Row(6, gameHub.VoiceLabel) + Row(7, "Return to game");
+            }
+            ClubHubSign.SetFittedText(questSettings, options.TrimEnd(), .0135f, .89f, .49f);
+            ClubHubSign.SetFittedText(settingsHint, hint, .0098f, .88f, .056f);
+        }
+        Vector3 stretchScale, stretchDestination, stretchOffset;
+        bool leftWasResizing, stretching, stretchUsesHands;
+
+        void UpdateQuestStretch(bool useHands, bool leftActive, bool rightActive, Vector3 leftPoint, Vector3 rightPoint)
+        {
+            if (stretchUsesHands != useHands)
+            {
+                EndQuestStretch();
+                leftWasResizing = false;
+                stretchUsesHands = useHands;
+            }
+
+            bool started = leftActive && (!leftWasResizing || !wasGrip);
+            leftWasResizing = leftActive;
+            if (!held || remoteHold || (rooms && rooms.Listening) || !rightActive || !leftActive)
+            {
+                EndQuestStretch();
                 return;
             }
 
-            var leftPoint = questLeft.PinchPoint;
-            var rightPoint = questRight.PinchPoint;
             float distance = Vector3.Distance(leftPoint, rightPoint);
-            if (!stretching && !leftWasPinched && distance >= .08f)
+            Vector3 midpoint = (leftPoint + rightPoint) * .5f;
+            if (!stretching && started && distance >= .08f)
             {
                 foreach (var collider in held.GetComponentsInChildren<Collider>())
                 {
@@ -275,11 +538,21 @@ namespace ClubHub
                     stretching = true;
                     stretchStart = distance;
                     stretchScale = held.transform.localScale;
+                    stretchOffset = held.position - midpoint;
                     break;
                 }
             }
-            if (stretching)
-                held.transform.localScale = stretchScale * Mathf.Clamp(distance / stretchStart, .5f, 2.5f);
+
+            if (!stretching) return;
+            float ratio = Mathf.Clamp(distance / stretchStart, .5f, 2.5f);
+            held.transform.localScale = stretchScale * ratio;
+            stretchDestination = midpoint + stretchOffset * ratio;
+        }
+
+        void EndQuestStretch()
+        {
+            if (stretching && held) grabOffset = rightHand.InverseTransformPoint(held.position);
+            stretching = false;
         }
 #endif
 
@@ -306,19 +579,10 @@ namespace ClubHub
                 if (material) marker.GetComponent<Renderer>().sharedMaterial = material;
             }
 #if UNITY_ANDROID
-            var torso = GameObject.CreatePrimitive(PrimitiveType.Capsule);
-            torso.name = "Local Quest torso";
-            var torsoCollider = torso.GetComponent<Collider>();
-            torsoCollider.enabled = false;
-            Destroy(torsoCollider);
-            questTorso = torso.transform;
-            questTorso.SetParent(transform, false);
-            questTorso.localScale = new Vector3(.43f, .29f, .27f);
-            var torsoRenderer = torso.GetComponent<MeshRenderer>();
-            if (material) torsoRenderer.sharedMaterial = material;
-            torsoRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-            torsoRenderer.receiveShadows = false;
-            UpdateQuestTorso();
+            questAvatar = gameObject.AddComponent<ClubHubLocalAvatar>();
+            questAvatar.Initialize(AvatarLook.Read(), true);
+            gameHub = ClubHubGameHub.Attach(this, questAvatar);
+            questAvatar.Follow(view.transform);
 
             var bed = GameObject.Find("Bed frame");
             if (bed && bed.TryGetComponent(out bedCollider))
@@ -326,10 +590,7 @@ namespace ClubHub
                 var label = new GameObject("Bed controls");
                 label.transform.SetParent(transform, true);
                 label.transform.position = bedCollider.bounds.center + Vector3.up * .86f;
-                sleepPrompt = label.AddComponent<TextMesh>();
-                sleepPrompt.anchor = TextAnchor.MiddleCenter;
-                sleepPrompt.fontSize = 48;
-                sleepPrompt.characterSize = .015f;
+                sleepPrompt = ClubHubSign.AddText(label, .015f);
                 sleepPrompt.text = "X to sleep in bed";
                 label.SetActive(false);
             }
@@ -349,6 +610,7 @@ namespace ClubHub
             Pose(head, view.transform);
             Pose(left, leftHand);
             Pose(right, rightHand);
+            FollowHead();
 #if UNITY_ANDROID
             if (UpdateQuestSleep(left))
             {
@@ -376,15 +638,43 @@ namespace ClubHub
             left.TryGetFeatureValue(CommonUsages.primary2DAxis, out Vector2 walk);
             right.TryGetFeatureValue(CommonUsages.primary2DAxis, out Vector2 turn);
 #if UNITY_ANDROID
-            if (moveWithRightStick) (walk, turn) = (turn, walk);
+            bool jumpButton = Pressed(right, CommonUsages.primaryButton);
+            bool jump = jumpButton && !wasQuestJump;
+            wasQuestJump = jumpButton;
+            bool blaster = held && !remoteHold && ClubHubRange.IsBlaster(held);
+            if (blaster) jump = false;
+            bool onPlayground = UpdateQuestPlayground(left, right, walk);
             bool trigger = Pressed(right, CommonUsages.triggerButton);
             bool triggerPressed = trigger && !wasTrigger;
             wasTrigger = trigger;
             if (menu && questSettings && questSettings.gameObject.activeSelf)
             {
                 pointer.enabled = false;
-                Move(Vector2.zero, view.transform.forward, false);
-                UpdateQuestSettings(walk.sqrMagnitude > turn.sqrMagnitude ? walk : turn, triggerPressed);
+                if (!onPlayground) Move(Vector2.zero, view.transform.forward, false);
+                var stick = walk.sqrMagnitude > turn.sqrMagnitude ? walk : turn;
+                bool back = Pressed(right, CommonUsages.secondaryButton);
+                if(editingName) NameInput(stick,triggerPressed,back);
+                else if (avatarSettings || roomSettings)
+                {
+                    bool open = avatarSettings
+                        ? wardrobe.Navigate(walk,turn.x,triggerPressed,Pressed(left,CommonUsages.primaryButton),back)
+                        : roomMenu.Navigate(stick,triggerPressed,back);
+                    if (!open)
+                    {
+                        if(avatarSettings) { SetMenu(false); return; }
+                        avatarSettings = roomSettings = false;
+                        settingsStickLatched = true;
+                        RefreshQuestMenu();
+                    }
+                }
+                else UpdateQuestSettings(stick, triggerPressed);
+                return;
+            }
+            if (moveWithRightStick) (walk, turn) = (turn, walk);
+            if (onPlayground)
+            {
+                pointer.enabled = false;
+                wasGrip = trigger;
                 return;
             }
 #else
@@ -396,7 +686,11 @@ namespace ClubHub
                 turnLatched = true;
             }
 #endif
+#if UNITY_ANDROID
+            Move(menu || walk.sqrMagnitude < .04f ? Vector2.zero : walk, view.transform.forward, !menu && jump);
+#else
             Move(menu || walk.sqrMagnitude < .04f ? Vector2.zero : walk, view.transform.forward, false);
+#endif
             var ray = new Ray(rightHand.position, rightHand.forward);
 #if UNITY_ANDROID
             const float rayLength = 3.5f;
@@ -406,9 +700,29 @@ namespace ClubHub
                 bool nearProp = Grab(ray, .35f, rightHand, rightTracked ? questRight.PinchPoint : (Vector3?)null);
                 if (!nearProp && !rightTracked) Interact(ray);
             }
-            UpdateQuestStretch(leftTracked && leftPinch, rightTracked && rightPinch);
-            leftWasPinched = leftPinch;
-            if (!grabPressed && wasGrip) Release(Vector3.ClampMagnitude(handVelocity, 12f));
+            if(pulling)
+            {
+                if(!trigger || !right.isValid || menu) pulling=null;
+                else
+                {
+                    float z=pulling.transform.parent.InverseTransformPoint(rightHand.position).z;
+                    pulling.SetDrawerTravel(pullValue+(pullStart-z)/.66f);
+                }
+            }
+            // Holding a blaster: the trigger keeps hold, grip or A fires.
+            bool fire = blaster && (Pressed(right, CommonUsages.gripButton) || jumpButton);
+            if (!menu && fire && !wasFire && ClubHubRange.Fire(held)) right.SendHapticImpulse(0, .55f, .05f);
+            wasFire = fire;
+            bool resizing = stretching;
+            if (rightTracked)
+                UpdateQuestStretch(true, !blaster && leftTracked && leftPinch, rightPinch,
+                    leftTracked ? questLeft.PinchPoint : leftHand.position, questRight.PinchPoint);
+            else
+                UpdateQuestStretch(false, !blaster && left.isValid && Pressed(left, CommonUsages.triggerButton),
+                    right.isValid && trigger, leftHand.position, rightHand.position);
+            UpdateThrow(right, grabPressed, rightTracked, resizing || stretching);
+            questRight?.CurlAround(held);
+            questLeft?.CurlAround(stretching ? held : null);
             wasGrip = grabPressed;
 #else
             bool teleport = Pressed(left, CommonUsages.primaryButton);
@@ -416,10 +730,14 @@ namespace ClubHub
             bool grip = right.isValid && Pressed(right, CommonUsages.gripButton);
             bool trigger = Pressed(right, CommonUsages.triggerButton);
             if (!menu && grip && !wasGrip) Grab(ray, .35f);
-            if (!grip && wasGrip) Release(Vector3.ClampMagnitude(handVelocity, 12f));
+            UpdateThrow(right, grip, false, false);
             if (!menu && trigger && !wasTrigger)
             {
-                if (teleport) Teleport(ray);
+                if (held && !remoteHold && ClubHubRange.IsBlaster(held))
+                {
+                    if (ClubHubRange.Fire(held)) right.SendHapticImpulse(0, .55f, .05f);
+                }
+                else if (teleport) Teleport(ray);
                 else Interact(ray);
             }
             wasGrip = grip;
@@ -433,9 +751,41 @@ namespace ClubHub
 #if UNITY_ANDROID
         void LateUpdate()
         {
-            if (questTorso) UpdateQuestTorso();
+            if (questAvatar) questAvatar.Follow(view.transform);
         }
 #endif
+
+        // The CharacterController sits on the rig root, but room-scale tracking moves the head away from it.
+        // Keep the capsule under the headset so props meet the player where they really stand.
+        void FollowHead()
+        {
+            if (!body.enabled) return;
+            Vector3 head = view.transform.localPosition;
+            var next = new Vector3(head.x, body.center.y, head.z);
+            if ((next - body.center).sqrMagnitude < .0004f) return;
+            // Only slide the capsule into free space, so leaning into a wall never shoves the rig.
+            Vector3 middle = transform.TransformPoint(next);
+            float reach = Mathf.Max(0f, body.height * .5f - body.radius);
+            int count = Physics.OverlapCapsuleNonAlloc(middle - Vector3.up * (reach - .12f), middle + Vector3.up * reach,
+                body.radius * .9f, bodyOverlap, ~(1 << 2), QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < count; i++)
+                if (bodyOverlap[i] != body && !bodyOverlap[i].attachedRigidbody) return;
+            body.center = next;
+        }
+
+        // Balls, pins and other loose props pass through the player's own capsule instead of bouncing off it.
+        void IgnorePropCollisions()
+        {
+            if (Time.unscaledTime < nextBodyScan || !body.enabled) return;
+            nextBodyScan = Time.unscaledTime + 1f;
+            foreach (var rigidbody in FindObjectsByType<Rigidbody>())
+            {
+                if (rigidbody.isKinematic && !rigidbody.GetComponent<ClubHubProp>()) continue;
+                foreach (var collider in rigidbody.GetComponentsInChildren<Collider>())
+                    if (collider != body && collider.attachedRigidbody == rigidbody)
+                        Physics.IgnoreCollision(body, collider, true);
+            }
+        }
 
         static bool Pressed(Device device, InputFeatureUsage<bool> usage) =>
             device.TryGetFeatureValue(usage, out bool active) && active;
@@ -452,7 +802,11 @@ namespace ClubHub
         {
             forward = Vector3.ProjectOnPlane(forward, Vector3.up).normalized;
             if (body.isGrounded) vertical = jump ? 5.2f : -2f;
-            vertical = Mathf.Max(vertical - 16f * Time.deltaTime, -24f);
+            float gravity = 16f;
+#if UNITY_ANDROID
+            if (vr) gravity *= questGravity;
+#endif
+            vertical = Mathf.Max(vertical - gravity * Time.deltaTime, -24f);
             var movement = (forward * input.y + Vector3.Cross(Vector3.up, forward) * input.x) * 3.8f;
             body.Move((movement + Vector3.up * vertical) * Time.deltaTime);
         }
@@ -477,6 +831,7 @@ namespace ClubHub
             body.enabled = false;
             transform.position = feet - Vector3.ProjectOnPlane(view.transform.position - transform.position, Vector3.up);
             body.enabled = true;
+            nextBodyScan = 0;
             vertical = 0f;
             return true;
         }
@@ -511,29 +866,93 @@ namespace ClubHub
             else if (Physics.Raycast(ray, out var hit, reach)) target = hit.rigidbody;
             if (!target || !target.TryGetComponent(out ClubHubProp prop)) return false;
             if (rooms && !rooms.TryGrab(prop, out remoteHold)) return true;
+#if UNITY_ANDROID
+            if (gameHub && !gameHub.Take(prop)) return true;
+#endif
             held = target;
             heldGravity = held.useGravity;
             if (!remoteHold) held.useGravity = false;
             grabOffset = vr ? rightHand.InverseTransformPoint(held.position) : Vector3.zero;
-            lastHand = rightHand.position;
+            if (ClubHubRange.IsBlaster(held)) grabOffset = Vector3.zero;
+            throwCount = throwNext = 0;
             return true;
+        }
+
+        // Sample once per XR pose, including the frame that opens the hand.
+        // Track the grab point so a wrist flick also moves an offset prop.
+        void UpdateThrow(Device controller, bool pressed, bool pinch, bool resizing)
+        {
+            if (!held) return;
+            bool tracked = pinch || (controller.isValid &&
+                controller.TryGetFeatureValue(CommonUsages.devicePosition, out _) &&
+                (!controller.TryGetFeatureValue(CommonUsages.isTracked, out bool active) || active));
+            if (!tracked || resizing || (throwCount > 0 && throwingWithPinch != pinch))
+            {
+                throwCount = 0;
+                if (!pressed || !tracked) Release(Vector3.zero);
+                return;
+            }
+            throwingWithPinch = pinch;
+            double now = Time.timeAsDouble;
+            Vector3 point = rightHand.TransformPoint(grabOffset);
+            int length = throwPositions.Length;
+            int previous = (throwNext + length - 1) % length;
+            // Do not turn tracking corrections or a long frame stall into a launch.
+            if (throwCount > 0 && (now - throwTimes[previous] > .10 ||
+                (point - throwPositions[previous]).sqrMagnitude > .45f * .45f))
+                throwCount = 0;
+            throwPositions[throwNext] = point;
+            throwTimes[throwNext] = now;
+            throwNext = (throwNext + 1) % length;
+            throwCount = Mathf.Min(length, throwCount + 1);
+            if (pressed) return;
+
+            // Fit a line over the final 85 ms to smooth tracking jitter.
+            Vector3 sum = Vector3.zero, weighted = Vector3.zero;
+            float time = 0, squares = 0;
+            int count = 0;
+            for (int i = 0; i < throwCount; i++)
+            {
+                int index = (throwNext + length - 1 - i) % length;
+                float age = (float)(now - throwTimes[index]);
+                if (age > .085f) break;
+                Vector3 delta = point - throwPositions[index];
+                sum += delta;
+                weighted += delta * age;
+                time += age;
+                squares += age * age;
+                count++;
+            }
+            float denominator = count * squares - time * time;
+            Vector3 velocity = denominator > .00005f
+                ? (count * weighted - sum * time) / denominator : Vector3.zero;
+            float speed = velocity.magnitude;
+            float gain = Mathf.Lerp(1f, 1.45f, Mathf.InverseLerp(.5f, 3f, speed));
+            Release(speed < .24f ? Vector3.zero : Vector3.ClampMagnitude(velocity * gain, 11.99f));
         }
 
         void FixedUpdate()
         {
             if (!held) return;
-            handVelocity = (rightHand.position - lastHand) / Time.fixedDeltaTime;
-            lastHand = rightHand.position;
             if (remoteHold) return;
             Vector3 destination = rightHand.TransformPoint(grabOffset);
 #if UNITY_ANDROID
-            if (stretching) destination = (questLeft.PinchPoint + questRight.PinchPoint) * .5f;
+            if (stretching) destination = stretchDestination;
 #endif
             held.linearVelocity = Vector3.ClampMagnitude((destination - held.position) * 16f, 11f);
+            if (ClubHubRange.IsBlaster(held))
+            {
+                // Keep the barrel lined up with the hand so shots go where the controller points.
+                held.angularVelocity = Vector3.zero;
+                held.MoveRotation(rightHand.rotation);
+            }
         }
 
         void Release(Vector3 velocity)
         {
+#if UNITY_ANDROID
+            EndQuestStretch();
+#endif
             if (!held) return;
             if (rooms) rooms.Release(held.GetComponent<ClubHubProp>(), velocity, remoteHold);
             if (!remoteHold)
@@ -549,23 +968,35 @@ namespace ClubHub
         {
             menu = open;
 #if UNITY_ANDROID
+            if(closet) closet.SetOpen(false);
+            closet=null;
+            editingName=false;
+            pulling=null;
             if (vr && open && boardKey == null)
             {
                 if (!questSettings)
                 {
                     var panel = new GameObject("Quest settings");
                     panel.transform.SetParent(transform, true);
-                    questSettings = panel.AddComponent<TextMesh>();
-                    questSettings.anchor = TextAnchor.MiddleCenter;
-                    questSettings.alignment = TextAlignment.Center;
-                    questSettings.fontSize = 48;
-                    questSettings.characterSize = .015f;
+                    ClubHubWorldUI.AddPanel(panel.transform, new Vector3(0,0,.022f), 1.16f, .89f);
+                    questSettings = ClubHubSign.AddText(panel, .0135f);
+                    questSettings.richText = true;
+                    settingsTitle = ClubHubWorldUI.Caption(panel.transform, "Title", .298f, .014f, new Color(.54f,.91f,1f));
+                    settingsHint = ClubHubWorldUI.Caption(panel.transform, "Controls", -.306f, .0098f, new Color(.75f,.86f,1f));
+
+                    wardrobe = new GameObject("Avatar settings").AddComponent<ClubHubWardrobe>();
+                    wardrobe.transform.SetParent(panel.transform,false);
+                    roomMenu = new GameObject("Multiplayer").AddComponent<ClubHubRoomMenu>();
+                    roomMenu.transform.SetParent(panel.transform,false);
                 }
                 questSettings.transform.SetPositionAndRotation(
                     view.transform.position + view.transform.forward * .9f, view.transform.rotation);
                 settingsSelection = 0;
+                avatarSettings = roomSettings = false;
+                questSpawnMenu = false;
+                gravityStickLatched = true;
                 questSettings.gameObject.SetActive(true);
-                UpdateQuestSettings(Vector2.zero, false);
+                RefreshQuestMenu();
                 settingsStickLatched = true;
             }
             else if (questSettings) questSettings.gameObject.SetActive(false);
@@ -642,6 +1073,8 @@ namespace ClubHub
             {
                 if (vr) return;
                 GUI.Label(new Rect(Screen.width / 2f - 5, Screen.height / 2f - 12, 20, 24), "+");
+                if (held && ClubHubRange.IsBlaster(held))
+                    GUI.Label(new Rect(Screen.width / 2f - 95, Screen.height / 2f + 44, 360, 24), "Left click  Fire     Right click  Drop");
                 GUI.Label(new Rect(16, 12, 560, 25), SceneManager.GetActiveScene().name + "   |   Esc menu");
                 if (Physics.Raycast(view.transform.position, view.transform.forward, out var hit, 3.5f))
                 {

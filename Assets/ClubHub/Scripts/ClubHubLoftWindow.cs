@@ -63,7 +63,7 @@ namespace ClubHub
             sky = new Material(shader);
             sky.SetColor("_BaseColor", new Color(.53f, .77f, .89f));
             trees = new Material(shader);
-            trees.SetTexture("_BaseMap", texture);
+            trees.mainTexture = texture;
             Piece("Grass plane", PrimitiveType.Quad, new Vector3(3, -.25f, 19),
                 new Vector3(46, 34, 1), grass).rotation = Quaternion.Euler(90, 0, 0);
             Piece("Sky backdrop", PrimitiveType.Quad, new Vector3(3, 10, 34),

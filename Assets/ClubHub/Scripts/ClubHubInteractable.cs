@@ -4,7 +4,7 @@ namespace ClubHub
 {
     public sealed class ClubHubInteractable : MonoBehaviour
     {
-        public enum Action { Door, Furniture, Board, Drawer }
+        public enum Action { Door, Furniture, Board, Drawer, Wardrobe }
         [SerializeField] Action action;
         [SerializeField] string destination;
         [SerializeField] string prompt;
@@ -80,11 +80,25 @@ namespace ClubHub
             Box(wardrobe, "Cabinet back", new Vector3(0, 0, .46f), new Vector3(1,1,.08f), material);
             foreach (var side in new[] { -.46f, .46f })
                 Box(wardrobe, "Cabinet side", new Vector3(side,0,0), new Vector3(.08f,1,1), material);
-            Box(wardrobe, "Cupboard", new Vector3(0,-.17f,0), new Vector3(.84f,.66f,.84f), material);
+            Box(wardrobe, "Shelf", new Vector3(0,-.17f,0), new Vector3(.84f,.035f,.92f), material);
+            Box(wardrobe, "Plinth", new Vector3(0,-.45f,0), new Vector3(.84f,.10f,.92f), material);
+            foreach (var old in GameObject.FindObjectsByType<Transform>(FindObjectsSortMode.None))
+                if (old.name == "Wardrobe handle") old.gameObject.SetActive(false);
+            var cabinetMenu = wardrobe.gameObject.AddComponent<ClubHubInteractable>();
+            cabinetMenu.action = Action.Wardrobe;
+            cabinetMenu.prompt = "Open wardrobe";
+            foreach (int side in new[] {-1,1})
+            {
+                var door = Box(wardrobe, "Wardrobe door", new Vector3(.211f*side,.14f,-.48f),
+                    new Vector3(.414f,.592f,.07f), material);
+                Box(door, "Handle",new Vector3(-side*.36f,0,-.88f),new Vector3(.07f,.21f,.76f),
+                    Resources.Load<Material>("ClubHubAvatar"));
+                if(side<0) cabinetMenu.leftDoor=door; else cabinetMenu.rightDoor=door;
+            }
 
             var drawer = new GameObject("Sliding drawer");
             drawer.transform.SetParent(wardrobe, false);
-            drawer.transform.localPosition = new Vector3(0,.22f,-.5f);
+            drawer.transform.localPosition = new Vector3(0,-.33f,-.5f);
             var trim = Resources.Load<Material>("ClubHubAvatar");
             Box(drawer.transform, "Drawer front", Vector3.zero, new Vector3(.88f,.115f,.07f), trim);
             Box(drawer.transform, "Drawer pull", new Vector3(0,0,-.06f), new Vector3(.25f,.025f,.055f), material);
@@ -102,7 +116,7 @@ namespace ClubHub
             interaction.drawerHome = drawer.transform.localPosition;
         }
 
-        static void Box(Transform parent, string name, Vector3 position, Vector3 size, Material material)
+        static Transform Box(Transform parent, string name, Vector3 position, Vector3 size, Material material)
         {
             var box = GameObject.CreatePrimitive(PrimitiveType.Cube);
             box.name = name;
@@ -110,6 +124,19 @@ namespace ClubHub
             box.transform.localPosition = position;
             box.transform.localScale = size;
             if (material) box.GetComponent<Renderer>().sharedMaterial = material;
+            return box.transform;
+        }
+
+        Transform leftDoor, rightDoor;
+        bool open;
+        public void SetOpen(bool value) => open=value;
+
+        void Update()
+        {
+            if (!leftDoor || !rightDoor) return;
+            float x = Mathf.MoveTowards(rightDoor.localPosition.x,open ? .41f : .211f,Time.deltaTime*.74f);
+            rightDoor.localPosition=new Vector3(x,.14f,-.48f);
+            leftDoor.localPosition=new Vector3(-x,.14f,-.48f);
         }
 
         internal void SetDrawerTravel(float travel) => drawerTarget = Mathf.Clamp01(travel);
@@ -117,7 +144,7 @@ namespace ClubHub
         void FixedUpdate()
         {
             if (!drawerBody || Mathf.Approximately(drawerTravel, drawerTarget)) return;
-            drawerTravel = Mathf.MoveTowards(drawerTravel, drawerTarget, Time.fixedDeltaTime * 1.4f);
+            drawerTravel = Mathf.MoveTowards(drawerTravel, drawerTarget, Time.fixedDeltaTime * 5f);
             drawerBody.MovePosition(transform.parent.TransformPoint(drawerHome + Vector3.back * (.66f * drawerTravel)));
         }
 
@@ -166,7 +193,8 @@ namespace ClubHub
             switch (action)
             {
                 case Action.Door:
-                    player.Travel(destination);
+                    if(TryGetComponent<ClubHubShutters>(out var door)) door.Enter(player,destination);
+                    else player.Travel(destination);
                     break;
                 case Action.Furniture when furniture && finishes.Length > 0:
                     finishIndex = (finishIndex + 1) % finishes.Length;
@@ -174,9 +202,18 @@ namespace ClubHub
                     PlayerPrefs.SetInt(preferenceKey, finishIndex);
                     PlayerPrefs.Save();
                     break;
+#if UNITY_ANDROID
+                case Action.Wardrobe:
+                    player.OpenCloset(this);
+                    break;
+                case Action.Drawer:
+                    player.BeginPull(this);
+                    break;
+#else
                 case Action.Drawer:
                     SetDrawerTravel(drawerTarget >= .5f ? 0f : 1f);
                     break;
+#endif
                 case Action.Board:
                     player.OpenBoard(preferenceKey, this);
                     break;

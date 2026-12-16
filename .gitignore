@@ -12,3 +12,12 @@
 *.jks
 .env
 .env.*
+
+# Local backups and preview renders
+/.voicefix-backup/
+/.backup-shootingrange/
+/build/
+/.utmp/
+/MapPreviews/
+*.apk
+*.aab

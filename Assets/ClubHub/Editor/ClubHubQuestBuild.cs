@@ -6,7 +6,6 @@ using UnityEditor.Build.Reporting;
 using UnityEditor.XR.Management;
 using UnityEngine.Rendering;
 using UnityEngine.XR.OpenXR;
-using UnityEngine.XR.Hands.OpenXR;
 using UnityEngine.XR.OpenXR.Features.MetaQuestSupport;
 using UnityEngine.XR.OpenXR.Features.Interactions;
 
@@ -28,10 +27,6 @@ namespace ClubHub.Editor
             if (!quest || !quest.enabled || !touch || !touch.enabled)
                 throw new BuildFailedException("Enable Meta Quest Support and Oculus Touch Controller Profile.");
             quest.ForceRemoveInternetPermission = false;
-            var hands = openXR.GetFeature<HandTracking>();
-            if (!hands) throw new BuildFailedException("Android OpenXR Hand Tracking Subsystem is missing.");
-            hands.enabled = true;
-
             xr.InitManagerOnStart = true;
             PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
             PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { GraphicsDeviceType.Vulkan });

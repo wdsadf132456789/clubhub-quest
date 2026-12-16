@@ -3,12 +3,13 @@ Shader "ClubHub/Scenery"
     Properties
     {
         _BaseColor ("Tint", Color) = (1,1,1,1)
-        _BaseMap ("Texture", 2D) = "white" {}
+        _MainTex ("Texture", 2D) = "white" {}
     }
     SubShader
     {
         Tags { "RenderPipeline"="UniversalPipeline" "RenderType"="TransparentCutout" "Queue"="AlphaTest" }
         Cull Off
+        ZWrite On
         Pass
         {
             HLSLPROGRAM
@@ -20,8 +21,8 @@ Shader "ClubHub/Scenery"
             CBUFFER_START(UnityPerMaterial)
                 half4 _BaseColor;
             CBUFFER_END
-            TEXTURE2D(_BaseMap);
-            SAMPLER(sampler_BaseMap);
+            TEXTURE2D(_MainTex);
+            SAMPLER(sampler_MainTex);
 
             struct Attributes
             {
@@ -46,7 +47,7 @@ Shader "ClubHub/Scenery"
             }
             half4 Frag(Varyings input) : SV_Target
             {
-                half4 color = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, input.uv) * _BaseColor;
+                half4 color = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, input.uv) * _BaseColor;
                 clip(color.a - .5);
                 return color;
             }
